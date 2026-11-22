@@ -169,6 +169,14 @@ def sample_next_token(logits, rng, temperature=1.0, top_k=None):
         probs = F.softmax(logits, dim=-1)
         return torch.multinomial(probs, num_samples=1, generator=rng)
 
+def _mask_banned_logits(logits, banned_ids):
+    if banned_ids is None or banned_ids.numel() == 0:
+        return logits
+    logits = logits.clone()
+    logits[..., banned_ids] = -float("inf")
+    return logits
+
+
 # -----------------------------------------------------------------------------
 
 class RowState:
@@ -187,12 +195,32 @@ class Engine:
         self.tokenizer = tokenizer # needed for tool use
 
     @torch.inference_mode()
-    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42):
+    def generate(self, tokens, num_samples=1, max_tokens=None, temperature=1.0, top_k=None, seed=42,
+                 prefix_embeds=None, banned_token_ids=None):
         """Same as generate, but does single prefill and then clones the KV cache."""
         assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
         device = self.model.get_device()
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
+
+        banned_ids = None
+        if banned_token_ids:
+            banned_ids = torch.tensor(
+                sorted(set(int(i) for i in banned_token_ids)),
+                dtype=torch.long,
+                device=device,
+            )
+
+        prefix_len = 0
+        if prefix_embeds is not None:
+            if prefix_embeds.dim() == 2:
+                prefix_embeds = prefix_embeds.unsqueeze(0)
+            assert prefix_embeds.size(0) == 1, "prefix_embeds must have batch size 1"
+            prefix_embeds = prefix_embeds.to(
+                device=device,
+                dtype=self.model.transformer.wte.weight.dtype,
+            )
+            prefix_len = prefix_embeds.size(1)
 
         # Get the special tokens we need to coordinate the tool use state machine
         get_special = lambda s: self.tokenizer.encode_special(s)
@@ -208,17 +236,26 @@ class Engine:
         kv_model_kwargs = {"num_heads": m.n_kv_head, "head_dim": m.n_embd // m.n_head, "num_layers": m.n_layer}
         kv_cache_prefill = KVCache(
             batch_size=1,
-            seq_len=len(tokens),
+            seq_len=len(tokens) + prefix_len,
             **kv_model_kwargs,
         )
         ids = torch.tensor([tokens], dtype=torch.long, device=device)
-        logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
+        if prefix_embeds is not None:
+            text_embeds = self.model.transformer.wte(ids)
+            prefill_embeds = torch.cat([prefix_embeds, text_embeds], dim=1)
+            logits = self.model.forward(inputs_embeds=prefill_embeds, kv_cache=kv_cache_prefill)
+        else:
+            logits = self.model.forward(ids, kv_cache=kv_cache_prefill)
         logits = logits[:, -1, :]
+        logits = _mask_banned_logits(logits, banned_ids)
         next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
         sampled_tokens = next_ids[:, 0].tolist()
 
         # 2) Replicate the KV cache for each sample/row
-        kv_length_hint = (len(tokens) + max_tokens) if max_tokens is not None else self.model.config.sequence_len
+        if max_tokens is not None:
+            kv_length_hint = prefix_len + len(tokens) + max_tokens
+        else:
+            kv_length_hint = max(self.model.config.sequence_len, prefix_len + len(tokens))
         kv_cache_decode = KVCache(
             batch_size=num_samples,
             seq_len=kv_length_hint,
@@ -251,6 +288,7 @@ class Engine:
                 # Forward the model and get the next token for each row
                 logits = self.model.forward(ids, kv_cache=kv_cache_decode)  # (B, T, vocab_size)
                 logits = logits[:, -1, :]  # (B, vocab_size) at last time step
+                logits = _mask_banned_logits(logits, banned_ids)
                 next_ids = sample_next_token(logits, rng, temperature, top_k)  # (B, 1)
                 sampled_tokens = next_ids[:, 0].tolist()
 

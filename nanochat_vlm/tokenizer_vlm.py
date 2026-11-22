@@ -1,24 +1,17 @@
-""" 
-BPE tokenizer for VLM models:
+"""VLM special-token definitions and tokenizer helpers."""
 
-It extends the base BPE tokenizer with specific configurations for VLM
-which may include handling of multimodal input tokens.
-For simplicity, I started with huggingface's implementation.
-RustBPE_vlm will be implemented later for performance optimization.
-"""
+from nanochat_vlm.tokenizer import SPECIAL_TOKENS
 
-import os, copy
-from functools import lru_cache
-
-SPECIAL_TOKENS_VLM = [
-    "<|bos|>",
-    "<|user_start|>",
-    "<|user_end|>",
-    "<|assistant_start|>",
-    "<|assistant_end|>",
-    "<|python_start|>",
-    "<|python_end|>",
-    "<|output_start|>",
-    "<|output_end|>",
-    "<|image|>",          # single image token for VLM input
+VISION_SPECIAL_TOKENS = [
+    "<|image|>",
 ]
+
+SPECIAL_TOKENS_VLM = SPECIAL_TOKENS + VISION_SPECIAL_TOKENS
+
+assert SPECIAL_TOKENS_VLM[:len(SPECIAL_TOKENS)] == SPECIAL_TOKENS
+assert len(set(SPECIAL_TOKENS_VLM)) == len(SPECIAL_TOKENS_VLM)
+
+
+def get_vision_token_ids(tokenizer):
+    specials = set(tokenizer.get_special_tokens())
+    return [tokenizer.encode_special(t) for t in VISION_SPECIAL_TOKENS if t in specials]
