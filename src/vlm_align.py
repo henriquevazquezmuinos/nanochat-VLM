@@ -31,7 +31,8 @@ from nanochat_vlm.vlm_data import (
     pad_text_batch,
     render_text_example,
 )
-from nanochat_vlm.vision import DummyVisionEncoder
+from nanochat_vlm.vlm_datasets import HFImageCaptionIterable
+from nanochat_vlm.vision import build_vision_encoder, freeze_module
 
 print_banner()
 
@@ -42,8 +43,13 @@ device_type = ""
 checkpoint_dir = ""
 model_tag = ""
 checkpoint_step = -1
+sequence_len = 0
 tokenizer_dir = ""
 data_dir = ""
+dataset = "synthetic"
+dataset_split = "train"
+dataset_max_items = 0
+caption_mode = "random"
 output_dir = ""
 prompt = "Describe the image."
 depth = 4
@@ -56,11 +62,14 @@ grad_clip = 1.0
 log_every = 1
 save_every = -1
 seed = 42
+vision_model = "dummy"
+vision_model_name = ""
 vision_dim = 512
 patch_size = 16
 image_size = 224
 max_text_len = 256
 synthetic_size = 64
+num_workers = 0
 
 config_keys = [k for k, v in globals().items() if not k.startswith("_") and isinstance(v, (int, float, bool, str))]
 exec(open(os.path.join("nanochat_vlm", "configurator.py")).read())
@@ -92,6 +101,7 @@ if checkpoint_dir:
         model_tag=model_tag or None,
         step=step,
         tokenizer_dir=tokenizer_dir or None,
+        sequence_len=sequence_len or None,
     )
 else:
     tokenizer = get_tokenizer(tokenizer_dir or None)
@@ -123,15 +133,18 @@ for param in model.parameters():
 model.eval()
 
 # -----------------------------------------------------------------------------
-# Frozen dummy vision encoder and trainable image-prefix adapter
-vision_encoder = DummyVisionEncoder(
+# Frozen vision encoder and trainable image-prefix adapter
+vision_encoder = build_vision_encoder(
+    vision_model,
     vision_dim=vision_dim,
     patch_size=patch_size,
     image_size=image_size,
+    model_name=vision_model_name or None,
 ).to(device)
-for param in vision_encoder.parameters():
-    param.requires_grad_(False)
-vision_encoder.eval()
+freeze_module(vision_encoder)
+vision_dim = vision_encoder.vision_dim
+image_size = vision_encoder.image_size
+patch_size = getattr(vision_encoder, "patch_size", patch_size)
 
 adapter = ImagePrefixAdapter(vision_dim, model.config.n_embd).to(device)
 optimizer = torch.optim.AdamW(
@@ -140,32 +153,47 @@ optimizer = torch.optim.AdamW(
     betas=(0.9, 0.95),
     weight_decay=weight_decay,
 )
+print0(f"Vision encoder: {vision_model} ({type(vision_encoder).__name__}), dim {vision_dim}")
+print0(f"Image size: {image_size}, patch size: {patch_size}")
 print0(f"Image prefix length: {vision_encoder.num_patches + 2}")
 print0(f"Trainable adapter parameters: {sum(p.numel() for p in adapter.parameters()):,}")
 print0(f"Frozen LM parameters: {sum(p.numel() for p in model.parameters()):,}")
 
 # -----------------------------------------------------------------------------
 # Data
-if data_dir:
-    dataset = JsonlImageCaptionDataset(
+if dataset == "synthetic" and data_dir:
+    data = JsonlImageCaptionDataset(
         os.path.join(data_dir, "manifest.jsonl"),
         image_size=image_size,
         prompt=prompt,
     )
-else:
-    dataset = SyntheticImageCaptionDataset(
+elif dataset == "synthetic":
+    data = SyntheticImageCaptionDataset(
         size=synthetic_size,
         image_size=image_size,
         prompt=prompt,
     )
+else:
+    data = HFImageCaptionIterable(
+        dataset,
+        split=dataset_split,
+        image_size=image_size,
+        max_items=dataset_max_items,
+        shard=ddp_rank,
+        num_shards=ddp_world_size,
+        seed=seed,
+        prompt=prompt,
+        caption_mode=caption_mode,
+    )
 loader = DataLoader(
-    dataset,
+    data,
     batch_size=device_batch_size,
-    shuffle=True,
+    shuffle=dataset == "synthetic" and not data_dir,
     drop_last=False,
     collate_fn=list,
-    num_workers=0,
+    num_workers=num_workers,
 )
+print0(f"Dataset: {dataset}/{dataset_split if dataset != 'synthetic' else 'synthetic'}")
 
 
 def infinite_loader(data_loader):
@@ -259,10 +287,16 @@ if master_process:
         "tokenizer_dir": tokenizer_dir,
         "model_config": model.config.__dict__,
         "vision_config": {
-            "type": "dummy",
+            "type": vision_model,
+            "model_name": vision_model_name or None,
             "vision_dim": vision_dim,
             "patch_size": patch_size,
             "image_size": image_size,
+            "num_patches": vision_encoder.num_patches,
+        },
+        "dataset": {
+            "name": dataset,
+            "split": dataset_split if dataset != "synthetic" else None,
         },
         "projector": {
             "image_prefix_len": vision_encoder.num_patches + 2,

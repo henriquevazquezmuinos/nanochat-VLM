@@ -48,13 +48,9 @@ class SyntheticImageCaptionDataset(Dataset):
 class JsonlImageCaptionDataset(Dataset):
     def __init__(self, manifest_path, image_size=224, prompt="Describe the image."):
         from PIL import Image
-        from torchvision import transforms
 
         self.image_cls = Image
-        self.transform = transforms.Compose([
-            transforms.Resize((image_size, image_size)),
-            transforms.ToTensor(),
-        ])
+        self.image_size = image_size
         self.root = os.path.dirname(os.path.abspath(manifest_path))
         self.prompt = prompt
         with open(manifest_path) as f:
@@ -68,8 +64,10 @@ class JsonlImageCaptionDataset(Dataset):
         image_path = record["image"]
         if not os.path.isabs(image_path):
             image_path = os.path.join(self.root, image_path)
-        image = self.image_cls.open(image_path).convert("RGB")
-        image = self.transform(image)
+        from nanochat_vlm.vision import preprocess_image
+
+        with self.image_cls.open(image_path) as image:
+            image = preprocess_image(image.convert("RGB"), self.image_size)
         return {
             "image": image,
             "conversation": caption_conversation(record["caption"], self.prompt),
@@ -78,6 +76,16 @@ class JsonlImageCaptionDataset(Dataset):
 
 def render_text_example(tokenizer, conversation, max_tokens=2048):
     return tokenizer.render_conversation(conversation, max_tokens=max_tokens)
+
+
+def render_generation_prompt(tokenizer, prompt):
+    """Build the chat prefix that primes the assistant after an image prefix."""
+    ids = [tokenizer.get_bos_token_id()]
+    ids.append(tokenizer.encode_special("<|user_start|>"))
+    ids.extend(tokenizer.encode(prompt))
+    ids.append(tokenizer.encode_special("<|user_end|>"))
+    ids.append(tokenizer.encode_special("<|assistant_start|>"))
+    return ids
 
 
 def pad_text_batch(tokenizer, examples, pad_token_id=None):

@@ -1,23 +1,23 @@
 import json
+import os
+import sys
 
 import torch
 from PIL import Image
-from torchvision import transforms
+
+sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 from nanochat_vlm.projector import VisionProjector
+from nanochat_vlm.vision import preprocess_image
 
 IMAGE_PATH = "test/assets/sample.png"
 RESULTS_PATH = "test/test_projector_results.json"
 PATCH_SIZE = 16
 LM_DIM = 768
 
-# 1) load a real image and turn it into a (C, H, W) tensor in [0, 1]
+# 1) load a real image and turn it into a (C, H, W) tensor
 image = Image.open(IMAGE_PATH).convert("RGB")
-to_tensor = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-])
-pixels = to_tensor(image)  # (3, 224, 224)
+pixels = preprocess_image(image, image_size=224, mean=(0.0, 0.0, 0.0), std=(1.0, 1.0, 1.0))
 
 # 2) split into non-overlapping patches, flatten each patch to a vector
 #    this is the same patchify step a ViT does before its own encoder

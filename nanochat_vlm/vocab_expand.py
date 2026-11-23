@@ -6,14 +6,14 @@ import os
 import torch
 import tiktoken
 
-from nanochat_vlm.checkpoint_manager import load_checkpoint, save_checkpoint
+from nanochat_vlm.checkpoint_manager import (
+    infer_model_config,
+    load_checkpoint,
+    save_checkpoint,
+    strip_compile_prefix,
+)
 from nanochat_vlm.tokenizer import RustBPETokenizer
 from nanochat_vlm.tokenizer_vlm import VISION_SPECIAL_TOKENS
-
-
-def _strip_compile_prefix(key):
-    prefix = "_orig_mod."
-    return key[len(prefix):] if key.startswith(prefix) else key
 
 
 def _encoding_fields(enc):
@@ -105,13 +105,20 @@ def expand_checkpoint(
     old_tokenizer_vocab_size=None,
     new_special_tokens=None,
     new_wte_std=1.0,
+    sequence_len=None,
 ):
     if os.path.abspath(checkpoint_dir) == os.path.abspath(out_checkpoint_dir):
         raise ValueError("Refusing to overwrite the original checkpoint directory")
 
     model_data, _, meta_data = load_checkpoint(checkpoint_dir, step, "cpu", load_optimizer=False)
-    model_data = {_strip_compile_prefix(k): v for k, v in model_data.items()}
+    model_data = strip_compile_prefix(model_data)
 
+    if meta_data is None or "model_config" not in meta_data:
+        inferred = infer_model_config(model_data, sequence_len=sequence_len or 2048)
+        inferred_kwargs = dict(inferred.__dict__)
+        if meta_data is None:
+            meta_data = {"step": step, "user_config": {}, "inferred_config": True}
+        meta_data["model_config"] = inferred_kwargs
     old_model_vocab_size = meta_data["model_config"]["vocab_size"]
     if old_tokenizer_vocab_size is None:
         old_tokenizer_vocab_size = old_model_vocab_size

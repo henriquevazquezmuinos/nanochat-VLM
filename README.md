@@ -89,6 +89,13 @@ nanochat-VLM/
 ├── nanochat_vlm/             # core library
 │   ├── tokenizer.py          # RustBPE-backed tokenizer wrapper (train/save/load/encode/decode)
 │   ├── tokenizer_vlm.py      # VLM special tokens (incl. <|image|>)
+│   ├── vocab_expand.py       # append-only tokenizer + wte/lm_head expansion
+│   ├── vision.py             # dummy patch encoder, frozen CLIP tower, preprocessing
+│   ├── vlm_data.py           # image-prefix fusion targets, datasets, chat prompts
+│   ├── vlm_datasets.py       # streaming COCO captions / Flickr30k loaders
+│   ├── vlm_inference.py      # shared pipeline loading, prefixing, caption generation
+│   ├── vlm_eval.py           # caption loss, ablations, captioning, retrieval evals
+│   ├── vlm_metrics.py        # BLEU-4, CIDEr-D, exact-match, diagnostics
 │   ├── dataset.py            # FineWeb-Edu parquet shard download + iteration
 │   ├── dataloader.py         # distributed token data loader
 │   ├── gpt.py                # GPT model definition (rotary, QK-norm, MQA, ...)
@@ -105,7 +112,11 @@ nanochat-VLM/
 │   ├── tok_train.py          # tokenizer training
 │   ├── tok_eval.py           # tokenizer evaluation
 │   ├── base_train.py         # text-only LM pretraining
-│   └── base_eval.py          # CORE benchmark evaluation of a trained model
+│   ├── base_eval.py          # CORE benchmark evaluation of a trained model
+│   ├── vlm_expand.py         # append vision tokens and expand a checkpoint
+│   ├── vlm_align.py          # projector-only alignment on captions
+│   ├── vlm_generate.py       # caption real images with a trained adapter
+│   └── vlm_eval.py           # held-out evaluation CLI (loss, ablations, metrics, retrieval)
 ├── notebooks/                # secondary, exploratory VLM notebooks (see above)
 ├── speedrun.sh                # reference end-to-end nanochat run script (upstream nanochat paths; see note below)
 └── README.md                  # project overview
@@ -124,7 +135,8 @@ source vlm-venv/bin/activate      # macOS/Linux
 # .\vlm-venv\Scripts\Activate.ps1   # Windows
 
 # install Python dependencies
-pip install torch wandb pyarrow pandas requests tiktoken tokenizers jinja2 psutil pyyaml maturin
+pip install torch wandb pyarrow pandas requests tiktoken tokenizers jinja2 psutil pyyaml maturin \
+    transformers huggingface_hub pillow fsspec aiohttp numpy
 
 # build the Rust BPE tokenizer (requires the Rust toolchain: https://rustup.rs)
 maturin develop --release --manifest-path rustbpe/Cargo.toml
@@ -158,6 +170,100 @@ python -m src.base_eval --max-per-task 100
 
 **Vision-Language exploration (secondary path):** open the notebooks in order —
 `ch1` → `ch2` → `ch3` → `ch4` → `ch5` → `ch6` in [`notebooks/`](notebooks/) — to walk through vision tokenization, projector training, fusion, forward pass, minimal training, and generation.
+
+---
+
+## 🖼️ VLM adapter on an existing text checkpoint
+
+The VLM path reuses a trained text-only checkpoint by **appending** vision special tokens
+and growing only the token embedding and output head. Old token ids and old-vocab logits
+are preserved exactly (see `test/test_vocab_expand.py`).
+
+```bash
+# 1) Append <|image|> to the tokenizer and grow wte/lm_head of a checkpoint.
+#    The original tokenizer and checkpoint are never overwritten.
+python -m src.vlm_expand \
+    --checkpoint-dir ~/.cache/nanochat/base_checkpoints \
+    --model-tag d20 \
+    --tokenizer-dir ~/.cache/nanochat/tokenizer \
+    --out-tokenizer-dir ~/.cache/nanochat/tokenizer_vlm \
+    --out-checkpoint-dir ~/.cache/nanochat/base_checkpoints/d20_vlm
+
+# 2) Projector-only alignment on real COCO captions (or --dataset flickr30k).
+#    Use --vision_model clip for the frozen CLIP ViT-B/32 tower.
+python -m src.vlm_align \
+    --checkpoint_dir=~/.cache/nanochat/base_checkpoints \
+    --model_tag=d20_vlm \
+    --tokenizer_dir=~/.cache/nanochat/tokenizer_vlm \
+    --dataset=coco --dataset_split=train \
+    --vision_model=clip \
+    --num_iterations=2000
+
+# 3) Caption real images.
+python -m src.vlm_generate \
+    --checkpoint-dir ~/.cache/nanochat/base_checkpoints --model-tag d20_vlm \
+    --tokenizer-dir ~/.cache/nanochat/tokenizer_vlm \
+    --adapter ~/.cache/nanochat/vlm_checkpoints/d20_vlm_projector/adapter_002000.pt \
+    --vision-model clip --dataset coco --split test --index 0
+
+# Batch captioning + BLEU-4 / exact-match on the first 50 test images
+python -m src.vlm_generate ... --dataset coco --split test --limit 50
+
+# Single local image
+python -m src.vlm_generate ... --image path/to/photo.jpg
+```
+
+Notes:
+
+* **Datasets.** `coco` and `flickr30k` stream images and captions from HuggingFace
+  parquet mirrors (`Multimodal-Fatima/COCO_captions_*`, `nlphuji/flickr30k`), so no
+  full download is needed. Set `HF_TOKEN` for higher rate limits. Splits are
+  `train` / `val` / `test`.
+* **Checkpoint metadata.** If `meta_*.json` is missing, the model config is inferred
+  from the weights. Attention head count cannot be recovered from weights, so override
+  it with `--n-head` / `--n-kv-head` when the checkpoint does not follow nanochat's
+  `n_head = ceil(model_dim / 128)` rule. Truncated checkpoint files fail with a clear
+  error.
+* **Adapter packaging.** Alignment writes `adapter_*.pt` plus a sibling `meta_*.json`
+  in `~/.cache/nanochat/vlm_checkpoints/<tag>_projector/`. `vlm_generate` reads the
+  vision config from that metadata automatically.
+* **Fusion.** Image patches are projected into the LM embedding space and prepended as
+  a continuous prefix (`image_start`, patch embeddings, `image_end`) before the text
+  tokens. No per-patch vocabulary tokens are used.
+
+### Evaluating the adapter
+
+`src/vlm_eval.py` reports caption loss and bits-per-byte, image ablations, captioning
+metrics, and caption-likelihood retrieval on held-out data.
+
+```bash
+# Caption loss + bpb on COCO val
+python -m src.vlm_eval \
+  --checkpoint-dir ~/.cache/nanochat/base_checkpoints --model-tag d20_vlm \
+  --tokenizer-dir ~/.cache/nanochat/tokenizer_vlm \
+  --adapter ~/.cache/nanochat/vlm_checkpoints/d20_vlm_projector/adapter_002000.pt \
+  --vision-model clip \
+  --task caption_loss --dataset coco --split val --limit 500
+
+# Ablations: correct vs no image vs blank/noise/blur/crop/occlusion/flip vs shuffled
+# image vs random adapter. Reports image_gain and instance_gain.
+python -m src.vlm_eval ... --task ablations
+
+# Captioning: BLEU-4, CIDEr-D, exact match, empty/repetition rates, shuffled control
+python -m src.vlm_eval ... --task captioning --limit 500
+
+# Retrieval R@1/5/10 via caption likelihood (start small, it is quadratic)
+python -m src.vlm_eval ... --task retrieval --retrieval-limit 50
+
+# Everything, with JSON + Markdown reports
+python -m src.vlm_eval ... --task all --limit 200 --retrieval-limit 50 \
+  --output eval/coco_test.json
+```
+
+`image_gain = loss(no_image) - loss(correct)` and
+`instance_gain = loss(shuffled_image) - loss(correct)`. A working adapter should have
+both positive; a random adapter or an ignored image gives an `instance_gain` near zero.
+The same command works with `--dataset flickr30k` for cross-dataset evaluation.
 
 ---
 

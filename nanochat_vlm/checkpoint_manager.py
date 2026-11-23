@@ -42,20 +42,65 @@ def save_checkpoint(checkpoint_dir, step, model_data, optimizer_data, meta_data)
 def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False):
     # Load the model state
     model_path = os.path.join(checkpoint_dir, f"model_{step:06d}.pt")
-    model_data = torch.load(model_path, map_location=device)
+    try:
+        model_data = torch.load(model_path, map_location=device)
+    except RuntimeError as exc:
+        size = os.path.getsize(model_path) if os.path.exists(model_path) else 0
+        raise RuntimeError(
+            f"Failed to load checkpoint {model_path} ({size} bytes). "
+            "The file is likely truncated or corrupted; re-download or re-save it."
+        ) from exc
     # Load the optimizer state if requested
     optimizer_data = None
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}.pt")
         optimizer_data = torch.load(optimizer_path, map_location=device)
-    # Load the metadata
+    # Load the metadata (may be absent for checkpoints saved without it)
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
-    with open(meta_path, "r") as f:
-        meta_data = json.load(f)
+    if os.path.exists(meta_path):
+        with open(meta_path, "r") as f:
+            meta_data = json.load(f)
+    else:
+        meta_data = None
     return model_data, optimizer_data, meta_data
 
 
-def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None):
+def strip_compile_prefix(state_dict):
+    """Remove the _orig_mod. prefix added by torch.compile."""
+    return {
+        (k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k): v
+        for k, v in state_dict.items()
+    }
+
+
+def infer_model_config(state_dict, sequence_len=2048):
+    """Infer a GPTConfig from raw weights using nanochat's architecture rules."""
+    state_dict = strip_compile_prefix(state_dict)
+    if "transformer.wte.weight" not in state_dict:
+        raise KeyError("state_dict has no transformer.wte.weight; cannot infer model config")
+    vocab_size, n_embd = state_dict["transformer.wte.weight"].shape
+    layer_indices = []
+    for key in state_dict:
+        match = re.match(r"transformer\.h\.(\d+)\.", key)
+        if match:
+            layer_indices.append(int(match.group(1)))
+    if not layer_indices:
+        raise KeyError("state_dict has no transformer.h.* weights; cannot infer model depth")
+    n_layer = max(layer_indices) + 1
+    # Head count is not recoverable from weights; nanochat derives it from width.
+    n_head = max(1, (n_embd + 127) // 128)
+    config = GPTConfig(
+        sequence_len=sequence_len,
+        vocab_size=int(vocab_size),
+        n_layer=n_layer,
+        n_head=n_head,
+        n_kv_head=n_head,
+        n_embd=int(n_embd),
+    )
+    return config
+
+
+def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None, sequence_len=None, config_overrides=None):
     """
     A bunch of repetitive code to build a model from a given checkpoint.
     Returns:
@@ -66,8 +111,22 @@ def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None):
     assert phase in ["train", "eval"], f"Invalid phase: {phase}"
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, step, device, load_optimizer=False)
     # Hack: fix torch compile issue, which prepends all keys with _orig_mod.
-    model_data = {k.lstrip("_orig_mod."): v for k, v in model_data.items()}
-    model_config_kwargs = meta_data["model_config"]
+    model_data = strip_compile_prefix(model_data)
+    if meta_data is not None and "model_config" in meta_data:
+        model_config_kwargs = dict(meta_data["model_config"])
+    else:
+        inferred = infer_model_config(model_data, sequence_len=sequence_len or 2048)
+        model_config_kwargs = dict(inferred.__dict__)
+        log0(
+            f"No metadata model_config found in {checkpoint_dir}; inferred {model_config_kwargs}"
+        )
+        if meta_data is None:
+            meta_data = {"step": step, "model_config": model_config_kwargs, "inferred_config": True}
+        else:
+            meta_data["model_config"] = model_config_kwargs
+            meta_data["inferred_config"] = True
+    if config_overrides:
+        model_config_kwargs.update(config_overrides)
     log0(f"Building model with config: {model_config_kwargs}")
     model_config = GPTConfig(**model_config_kwargs)
     with torch.device("meta"):
@@ -121,7 +180,8 @@ def find_last_step(checkpoint_dir):
 # -----------------------------------------------------------------------------
 # convenience functions that take into account nanochat's directory structure
 
-def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, tokenizer_dir=None):
+def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=None, tokenizer_dir=None,
+                        sequence_len=None, config_overrides=None):
     if model_tag is None:
         # guess the model tag by defaulting to the largest model
         model_tag = find_largest_model(checkpoints_dir)
@@ -133,7 +193,15 @@ def load_model_from_dir(checkpoints_dir, device, phase, model_tag=None, step=Non
     assert step is not None, f"No checkpoints found in {checkpoint_dir}"
     # build the model
     log0(f"Loading model from {checkpoint_dir} with step {step}")
-    model, tokenizer, meta_data = build_model(checkpoint_dir, step, device, phase, tokenizer_dir=tokenizer_dir)
+    model, tokenizer, meta_data = build_model(
+        checkpoint_dir,
+        step,
+        device,
+        phase,
+        tokenizer_dir=tokenizer_dir,
+        sequence_len=sequence_len,
+        config_overrides=config_overrides,
+    )
     return model, tokenizer, meta_data
 
 def load_model(source, *args, **kwargs):
