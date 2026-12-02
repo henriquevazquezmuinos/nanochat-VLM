@@ -144,11 +144,9 @@ def expand_checkpoint(
         if key.startswith("value_embeds.") and key.endswith(".weight")
     )
     old_rows = model_data["transformer.wte.weight"].shape[0]
-    if old_rows != old_model_vocab_size:
-        # Newer nanochat checkpoints pad the embedding rows to a multiple of 64.
-        new_rows = ((new_vocab_size + 63) // 64) * 64
-    else:
-        new_rows = new_vocab_size
+    # Match GPT's padding so the expanded checkpoint loads without shape errors,
+    # including when the source checkpoint was saved before padding was added.
+    new_rows = ((new_vocab_size + 63) // 64) * 64
     for key in vocab_keys:
         weight = model_data[key]
         if weight.shape[0] != old_rows:

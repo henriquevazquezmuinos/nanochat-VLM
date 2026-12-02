@@ -72,6 +72,37 @@ def _patch_missing_keys(model_data, model_config):
             log0(f"Patching missing {gate_key} in model data to 0.0")
 
 
+def _pad_vocab_weights(model_data, model):
+    """Pad vocab-sized checkpoint tensors to the model's padded vocab size.
+
+    GPT pads embedding/unembedding rows up to a multiple of 64 for efficiency.
+    Older checkpoints (including ones produced by earlier vocabulary expansion)
+    may only store the tokenizer's vocab rows, so pad them with zeros before
+    loading. The extra rows are never read: token ids stay below the tokenizer
+    vocab size and forward() slices the logits back to config.vocab_size.
+    """
+    target_rows = model.transformer.wte.weight.shape[0]
+    vocab_keys = ["transformer.wte.weight", "lm_head.weight"]
+    vocab_keys.extend(
+        key
+        for key in model_data
+        if key.startswith("value_embeds.") and key.endswith(".weight")
+    )
+    for key in vocab_keys:
+        if key not in model_data:
+            continue
+        weight = model_data[key]
+        if weight.shape[0] == target_rows:
+            continue
+        if weight.shape[0] > target_rows:
+            model_data[key] = weight[:target_rows].clone()
+        else:
+            padded = weight.new_zeros((target_rows, *weight.shape[1:]))
+            padded[: weight.shape[0]].copy_(weight)
+            model_data[key] = padded
+        log0(f"Padding {key} rows from {weight.shape[0]} to {target_rows}")
+
+
 def infer_model_config(model_data, sequence_len=2048, vocab_size=None):
     """Infer a GPTConfig from raw weights when metadata is unavailable."""
     model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
@@ -198,6 +229,7 @@ def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None, sequenc
     # Load the model state
     model.to_empty(device=device)
     model.init_weights() # note: this is dumb, but we need to init the rotary embeddings. TODO: fix model re-init
+    _pad_vocab_weights(model_data, model)
     model.load_state_dict(model_data, strict=True, assign=True)
     # Put the model in the right training phase / mode
     if phase == "eval":
