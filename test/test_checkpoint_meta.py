@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
     save_checkpoint(checkpoint_dir, 0, model.state_dict(), None, {"step": 0, "model_config": config.__dict__})
     os.remove(os.path.join(checkpoint_dir, "meta_000000.json"))
 
-    inferred = infer_model_config(model.state_dict(), sequence_len=32)
+    inferred = infer_model_config(model.state_dict(), sequence_len=32, vocab_size=tokenizer.get_vocab_size())
     assert inferred.n_layer == config.n_layer
     assert inferred.n_embd == config.n_embd
     assert inferred.vocab_size == config.vocab_size

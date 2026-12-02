@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from nanochat_vlm.projector import ImagePrefixAdapter
 from nanochat_vlm.vlm_data import (
+    build_model_ids,
     build_targets,
     caption_conversation,
     pad_text_batch,
@@ -97,9 +98,15 @@ def _batch_text_losses(
         inputs_embeds = text_embeds
     else:
         inputs_embeds = torch.cat([prefix.to(text_embeds.dtype), text_embeds], dim=1)
+    model_ids = build_model_ids(tokenizer, text_ids, prefix_len)
     targets = build_targets(text_ids, text_mask, prefix_len)
     with _autocast(device):
-        loss2d = model(inputs_embeds=inputs_embeds, targets=targets, loss_reduction="none")
+        loss2d = model(
+            inputs_embeds=inputs_embeds,
+            idx=model_ids,
+            targets=targets,
+            loss_reduction="none",
+        )
     loss2d = loss2d.view(targets.shape)
     valid = targets >= 0
     safe_targets = torch.where(valid, targets, torch.zeros_like(targets))
@@ -364,9 +371,15 @@ def _score_caption_batch(model, tokenizer, prefix, text_ids, text_mask):
     prefix = prefix.expand(text_ids.size(0), -1, -1)
     text_embeds = model.transformer.wte(text_ids)
     inputs_embeds = torch.cat([prefix.to(text_embeds.dtype), text_embeds], dim=1)
+    model_ids = build_model_ids(tokenizer, text_ids, prefix_len)
     targets = build_targets(text_ids, text_mask, prefix_len)
     with _autocast(text_ids.device):
-        loss2d = model(inputs_embeds=inputs_embeds, targets=targets, loss_reduction="none")
+        loss2d = model(
+            inputs_embeds=inputs_embeds,
+            idx=model_ids,
+            targets=targets,
+            loss_reduction="none",
+        )
     loss2d = loss2d.view(targets.shape)
     valid = targets >= 0
     return -(loss2d * valid).sum(dim=1)

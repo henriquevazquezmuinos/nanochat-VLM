@@ -73,7 +73,7 @@ These notebooks **do not replace** the main training pipeline and are **not the 
 
 **1. Tokenizer.** A byte-level BPE tokenizer (via [`rustbpe`](rustbpe/), a small Rust training routine, exported for fast inference through `tiktoken`/HuggingFace `tokenizers`) trained directly on the pretraining corpus. Special tokens (`<|bos|>`, `<|user_start|>`, `<|assistant_start|>`, `<|image|>`, …) are reserved up front in [`nanochat_vlm/tokenizer_vlm.py`](nanochat_vlm/tokenizer_vlm.py) so the same vocabulary can later carry image placeholders.
 
-**2. Base language model.** A GPT-style decoder-only Transformer ([`nanochat_vlm/gpt.py`](nanochat_vlm/gpt.py)) with: rotary embeddings (no learned positional embeddings), QK-norm, untied input/output embeddings, ReLU² MLP activation, bias-free linear layers, parameter-free RMSNorm, and Multi-Query Attention for cheaper inference. Optimized with a mix of **Muon** (hidden matrices) and **AdamW** (embeddings/scalars), see [`nanochat_vlm/muon.py`](nanochat_vlm/muon.py) / [`nanochat_vlm/adamw.py`](nanochat_vlm/adamw.py). Data is streamed from FineWeb-Edu parquet shards ([`nanochat_vlm/dataset.py`](nanochat_vlm/dataset.py), [`nanochat_vlm/dataloader.py`](nanochat_vlm/dataloader.py)).
+**2. Base language model.** A GPT-style decoder-only Transformer ([`nanochat_vlm/gpt.py`](nanochat_vlm/gpt.py)) with: rotary embeddings (no learned positional embeddings), QK-norm, untied input/output embeddings, ReLU² MLP activation, bias-free linear layers, parameter-free RMSNorm, Group-Query Attention, sliding-window attention, and value embeddings. Optimized with a mix of **Muon** (hidden matrices) and **AdamW** (embeddings/scalars) via [`nanochat_vlm/optim.py`](nanochat_vlm/optim.py). Data is streamed from ClimbMix parquet shards ([`nanochat_vlm/dataset.py`](nanochat_vlm/dataset.py), [`nanochat_vlm/dataloader.py`](nanochat_vlm/dataloader.py)).
 
 **3. Vision → language bridge (in progress).** A pretrained vision encoder (CLIP/ViT/DINO) produces patch embeddings, which a linear/MLP **projector** maps into the LM's embedding space. Image tokens are prepended to the text sequence (`[IMG]* + text`) with a matching attention mask, so the frozen (or fine-tuned) LM attends over both modalities jointly. This is currently developed and validated in the `notebooks/` (secondary path) before being promoted into `src/` training scripts.
 
@@ -89,17 +89,19 @@ nanochat-VLM/
 ├── nanochat_vlm/             # core library
 │   ├── tokenizer.py          # RustBPE-backed tokenizer wrapper (train/save/load/encode/decode)
 │   ├── tokenizer_vlm.py      # VLM special tokens (incl. <|image|>)
-│   ├── vocab_expand.py       # append-only tokenizer + wte/lm_head expansion
+│   ├── vocab_expand.py       # append-only tokenizer + wte/lm_head/value_embeds expansion
 │   ├── vision.py             # dummy patch encoder, frozen CLIP tower, preprocessing
 │   ├── vlm_data.py           # image-prefix fusion targets, datasets, chat prompts
 │   ├── vlm_datasets.py       # streaming COCO captions / Flickr30k loaders
 │   ├── vlm_inference.py      # shared pipeline loading, prefixing, caption generation
 │   ├── vlm_eval.py           # caption loss, ablations, captioning, retrieval evals
 │   ├── vlm_metrics.py        # BLEU-4, CIDEr-D, exact-match, diagnostics
-│   ├── dataset.py            # FineWeb-Edu parquet shard download + iteration
+│   ├── dataset.py            # ClimbMix parquet shard download + iteration
 │   ├── dataloader.py         # distributed token data loader
-│   ├── gpt.py                # GPT model definition (rotary, QK-norm, MQA, ...)
-│   ├── muon.py / adamw.py    # optimizers (Muon for matrices, AdamW for the rest)
+│   ├── gpt.py                # GPT model definition (rotary, QK-norm, GQA, sliding window, ...)
+│   ├── optim.py              # combined Muon + AdamW optimizer
+│   ├── flash_attention.py    # FA3 with SDPA fallback
+│   ├── fp8.py                # optional FP8 training path
 │   ├── engine.py             # inference/generation engine
 │   ├── core_eval.py          # CORE benchmark evaluation
 │   ├── loss_eval.py          # bits-per-byte loss evaluation
@@ -122,34 +124,43 @@ nanochat-VLM/
 └── README.md                  # project overview
 ```
 
-> **Status note:** the VLM stages (vision encoder integration, fusion, multimodal training/eval, chat SFT/web UI) are being prototyped in `notebooks/` and are not yet promoted to `src/` scripts. `speedrun.sh` is carried over from upstream nanochat and still references its original module layout (`scripts.*`, `nanochat.*`); use the commands below (`src.*`, `nanochat_vlm.*`) to run this repo's pipeline instead.
+> **Status note:** the core `nanochat_vlm/` modules track the upstream [`nanochat`](https://github.com/karpathy/nanochat) implementation, with VLM-specific patches for continuous image prefixes. The VLM pipeline lives in `src/vlm_*.py`; `speedrun.sh` is carried over from upstream nanochat and still references its original module layout (`scripts.*`, `nanochat.*`). Use the commands below (`src.*`, `nanochat_vlm.*`) instead.
 
 ---
 
 ## 🛠️ Setup
 
 ```bash
-# create & activate a virtual environment
+# create the environment and install dependencies with uv
+uv sync --extra cpu   # or: uv sync --extra gpu
+
+# build the Rust BPE tokenizer (requires the Rust toolchain: https://rustup.rs)
+uv run maturin develop --release --manifest-path rustbpe/Cargo.toml
+```
+
+If you prefer plain pip:
+
+```bash
 python -m venv vlm-venv
 source vlm-venv/bin/activate      # macOS/Linux
 # .\vlm-venv\Scripts\Activate.ps1   # Windows
 
-# install Python dependencies
 pip install torch wandb pyarrow pandas requests tiktoken tokenizers jinja2 psutil pyyaml maturin \
     transformers huggingface_hub pillow fsspec aiohttp numpy
 
-# build the Rust BPE tokenizer (requires the Rust toolchain: https://rustup.rs)
 maturin develop --release --manifest-path rustbpe/Cargo.toml
 ```
 
 By default all caches/checkpoints/data go to `~/.cache/nanochat` (override with the `NANOCHAT_BASE_DIR` env var).
+
+When using uv, keep the same extra when running commands, e.g. `uv run --extra cpu python -m src.base_train ...` or `uv run --extra gpu ...`.
 
 ---
 
 ## ▶️ How to Run
 
 ```bash
-# 1) Download a few FineWeb-Edu shards (each ~100MB; -n -1 downloads all 1822)
+# 1) Download a few ClimbMix shards (-n -1 downloads all 6542)
 python -m nanochat_vlm.dataset -n 8
 
 # 2) Train the tokenizer on ~2B characters
@@ -158,14 +169,16 @@ python -m src.tok_eval
 
 # 3) Pretrain the base language model
 # GPU (single node, e.g. 8xH100):
-torchrun --standalone --nproc_per_node=8 -m src.base_train -- --depth=20
+uv run --extra gpu torchrun --standalone --nproc_per_node=8 -m src.base_train --depth=20
 
 # CPU / Apple Silicon (tiny smoke-test model):
-python -m src.base_train --depth=4 --max_seq_len=512 --device_batch_size=1 \
-    --eval_tokens=512 --core_metric_every=-1 --total_batch_size=512 --num_iterations=20
+# TORCH_COMPILE_DISABLE=1 avoids requiring a local C++ compiler for the fused optimizer.
+TORCH_COMPILE_DISABLE=1 uv run --extra cpu python -m src.base_train --depth=4 \
+    --max-seq-len=512 --device-batch-size=1 --eval-tokens=512 \
+    --core-metric-every=-1 --total-batch-size=512 --num-iterations=20
 
 # 4) Evaluate the trained base model on CORE benchmarks
-python -m src.base_eval --max-per-task 100
+uv run --extra cpu python -m src.base_eval --max-per-task 100
 ```
 
 **Vision-Language exploration (secondary path):** open the notebooks in order —

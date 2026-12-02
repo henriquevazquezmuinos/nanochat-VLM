@@ -101,6 +101,30 @@ def pad_text_batch(tokenizer, examples, pad_token_id=None):
     return text_ids, text_mask
 
 
+def build_model_ids(tokenizer, text_ids, prefix_len):
+    """Build token ids matching a continuous image prefix.
+
+    Newer nanochat checkpoints use token-indexed value embeddings, so the model
+    needs an id for every position even when the prefix is supplied as
+    continuous embeddings. Use the reserved image token for all prefix slots.
+    """
+    if prefix_len <= 0:
+        return text_ids
+    try:
+        image_token_id = tokenizer.encode_special("<|image|>")
+    except Exception:
+        image_token_id = tokenizer.get_bos_token_id()
+    if image_token_id is None:
+        image_token_id = tokenizer.get_bos_token_id()
+    prefix_ids = torch.full(
+        (text_ids.size(0), prefix_len),
+        image_token_id,
+        dtype=torch.long,
+        device=text_ids.device,
+    )
+    return torch.cat([prefix_ids, text_ids], dim=1)
+
+
 def build_targets(text_ids, text_mask, prefix_len):
     batch_size, text_len = text_ids.shape
     targets = torch.full(

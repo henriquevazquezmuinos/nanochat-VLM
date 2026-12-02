@@ -29,7 +29,7 @@ ids = torch.randint(0, model_config.vocab_size, (2, 8))
 with torch.no_grad():
     logits_from_ids = model(ids)
     text_embeds = model.transformer.wte(ids)
-    logits_from_embeds = model(inputs_embeds=text_embeds)
+    logits_from_embeds = model(inputs_embeds=text_embeds, idx=ids)
 assert torch.allclose(logits_from_ids, logits_from_embeds)
 
 for param in model.parameters():

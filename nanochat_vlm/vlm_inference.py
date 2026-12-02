@@ -185,6 +185,18 @@ def generate_caption_with_prefix(
     device = model.get_device()
     dtype = model_dtype(model)
     image_prefix = image_prefix.to(device=device, dtype=dtype)
+    try:
+        image_token_id = tokenizer.encode_special("<|image|>")
+    except Exception:
+        image_token_id = tokenizer.get_bos_token_id()
+    if image_token_id is None:
+        image_token_id = tokenizer.get_bos_token_id()
+    prefix_token_ids = torch.full(
+        (1, image_prefix.size(1)),
+        image_token_id,
+        dtype=torch.long,
+        device=device,
+    )
     if use_chat:
         prompt_ids = render_generation_prompt(tokenizer, prompt)
     else:
@@ -198,6 +210,7 @@ def generate_caption_with_prefix(
         top_k=top_k,
         seed=seed,
         prefix_embeds=image_prefix,
+        prefix_token_ids=prefix_token_ids,
         banned_token_ids=get_vision_token_ids(tokenizer),
     )
     generated = results[0][len(prompt_ids):]

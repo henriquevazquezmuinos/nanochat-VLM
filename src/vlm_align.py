@@ -26,6 +26,7 @@ from nanochat_vlm.tokenizer import get_tokenizer
 from nanochat_vlm.vlm_data import (
     JsonlImageCaptionDataset,
     SyntheticImageCaptionDataset,
+    build_model_ids,
     build_targets,
     combine_prefix_and_text,
     pad_text_batch,
@@ -230,13 +231,14 @@ for step in range(num_iterations):
             vision_feats = vision_encoder(images)
         image_prefix = adapter(vision_feats)
         inputs_embeds = combine_prefix_and_text(model, image_prefix, text_ids)
+        model_ids = build_model_ids(tokenizer, text_ids, image_prefix.size(1))
         targets = build_targets(text_ids, text_mask, image_prefix.size(1))
         if inputs_embeds.size(1) > model.config.sequence_len:
             raise ValueError(
                 f"Sequence length {inputs_embeds.size(1)} exceeds model limit "
                 f"{model.config.sequence_len}; reduce max_text_len or image size"
             )
-        loss = model(inputs_embeds=inputs_embeds, targets=targets)
+        loss = model(inputs_embeds=inputs_embeds, idx=model_ids, targets=targets)
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()

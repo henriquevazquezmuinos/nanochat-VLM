@@ -114,7 +114,11 @@ def expand_checkpoint(
     model_data = strip_compile_prefix(model_data)
 
     if meta_data is None or "model_config" not in meta_data:
-        inferred = infer_model_config(model_data, sequence_len=sequence_len or 2048)
+        inferred = infer_model_config(
+            model_data,
+            sequence_len=sequence_len or 2048,
+            vocab_size=old_tokenizer_vocab_size,
+        )
         inferred_kwargs = dict(inferred.__dict__)
         if meta_data is None:
             meta_data = {"step": step, "user_config": {}, "inferred_config": True}
@@ -133,18 +137,30 @@ def expand_checkpoint(
             f"({old_tokenizer_vocab_size})"
         )
 
-    copy_rows = min(old_model_vocab_size, old_tokenizer_vocab_size, new_vocab_size)
-    for key in ("transformer.wte.weight", "lm_head.weight"):
+    vocab_keys = ["transformer.wte.weight", "lm_head.weight"]
+    vocab_keys.extend(
+        key
+        for key in model_data
+        if key.startswith("value_embeds.") and key.endswith(".weight")
+    )
+    old_rows = model_data["transformer.wte.weight"].shape[0]
+    if old_rows != old_model_vocab_size:
+        # Newer nanochat checkpoints pad the embedding rows to a multiple of 64.
+        new_rows = ((new_vocab_size + 63) // 64) * 64
+    else:
+        new_rows = new_vocab_size
+    for key in vocab_keys:
         weight = model_data[key]
-        if weight.shape[0] != old_model_vocab_size:
+        if weight.shape[0] != old_rows:
             raise ValueError(
-                f"{key} has {weight.shape[0]} rows, expected {old_model_vocab_size}"
+                f"{key} has {weight.shape[0]} rows, expected {old_rows}"
             )
-        new_weight = weight.new_empty((new_vocab_size, weight.shape[1]))
-        if key.startswith("transformer"):
+        new_weight = weight.new_empty((new_rows, weight.shape[1]))
+        if key.startswith("transformer") or key.startswith("value_embeds."):
             torch.nn.init.normal_(new_weight, mean=0.0, std=new_wte_std)
         else:
             new_weight.zero_()
+        copy_rows = min(old_rows, new_rows)
         if copy_rows > 0:
             new_weight[:copy_rows].copy_(weight[:copy_rows])
         model_data[key] = new_weight
